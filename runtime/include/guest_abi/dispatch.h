@@ -1,12 +1,14 @@
 #pragma once
 
 #include "guest_abi/cpu_context.h"
+#include "platform/thread_local.h"
 #include "guest_abi/exec_guard.h"
 #include "guest_abi/guest_region.h"
 #include "isa/ppc_isa_config.h"
 #include "isa/ppc_isa_cr.h"
 
 #include <array>
+#include <utility>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -27,11 +29,12 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // The raw dispatch table leaves these targets out, so an indirect call to one
 // always reaches InvokeIndirectCpuSlow, which applies the options; the fast
 // path every other indirect call takes never tests for them.
-inline bool HasRuntimeCallOptions(uint32_t target) {
+__attribute__((always_inline)) inline bool HasRuntimeCallOptions(uint32_t target) {
     return ::GuestRegion::Is<0x8023BD38u>(target);
 }
 
-inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
+// Inlined so a static call with a constant target folds it away (it ran on ~45k call sites).
+__attribute__((always_inline)) inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
     if (HasRuntimeCallOptions(target)) {
         // ScnRenderer::createPath receives the post-processing path mask in r4.
         ctx->gpr[4] = FilterScnRendererPathMaskOption(ctx->gpr[4]);
@@ -225,24 +228,30 @@ public:
         if (!cpu_) {
             return;
         }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            saved_[i] = cpu_->gpr[14 + i];
-        }
+        CopyHalves(saved_.data(), &cpu_->gpr[14]);
     }
 
     ~PpcNonvolatileGprGuard() noexcept {
         if (!cpu_) {
             return;
         }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            cpu_->gpr[14 + i] = saved_[i];
-        }
+        CopyHalves(&cpu_->gpr[14], saved_.data());
     }
 
     PpcNonvolatileGprGuard(const PpcNonvolatileGprGuard&) = delete;
     PpcNonvolatileGprGuard& operator=(const PpcNonvolatileGprGuard&) = delete;
 
 private:
+    // Straight-line word copies: GCC turned the 18-word loop (and any memcpy of it) into a call
+    // to memcpy, most of this guard's cost around hot HLE calls such as OSLockMutex.
+    template <size_t... I>
+    static void CopyWords(uint32_t* dst, const uint32_t* src, std::index_sequence<I...>) noexcept {
+        ((dst[I] = src[I]), ...);
+    }
+    static void CopyHalves(uint32_t* dst, const uint32_t* src) noexcept {
+        CopyWords(dst, src, std::make_index_sequence<18>{});
+    }
+
     CpuContext* cpu_ = nullptr;
     // Left uninitialized: enabled writes all 18 slots before reading them, disabled reads none,
     // so skipping the zero-fill saves 72 bytes of stack work on the common disabled hot path.
@@ -317,8 +326,15 @@ struct IndirectResolvedDispatchMemoEntry {
     uint32_t address;
     const TranslatedFunctionInfo* info;
 };
+#if MKW_EMULATED_TLS
+using IndirectResolvedDispatchMemo =
+    std::array<IndirectResolvedDispatchMemoEntry, kIndirectDispatchCacheEntries>;
+MKW_TLS_GLOBAL(IndirectResolvedDispatchMemo, g_indirectResolvedDispatchMemo)
+#define g_indirectResolvedDispatchMemo MKW_TLS_REF(g_indirectResolvedDispatchMemo)
+#else
 inline thread_local IndirectResolvedDispatchMemoEntry
     g_indirectResolvedDispatchMemo[kIndirectDispatchCacheEntries]{};
+#endif
 
 // Every raw dispatch record in one open-addressed table, built by Finalize and shared by all
 // threads. Kept at most half full, so a lookup almost always reads a single slot, and unlike a

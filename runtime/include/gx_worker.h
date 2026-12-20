@@ -1,6 +1,7 @@
 #pragma once
 
 #include "perf_stats.h"
+#include "platform/thread_local.h"
 
 #include <atomic>
 #include <cstddef>
@@ -18,8 +19,15 @@ namespace detail {
 inline constexpr size_t kAlign = 16;
 
 extern std::atomic<bool> g_active;
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(bool, t_onWorker, false)
+#define t_onWorker MKW_TLS_REF(t_onWorker)
+MKW_TLS_GLOBAL(int, t_inlineDepth, 0)
+#define t_inlineDepth MKW_TLS_REF(t_inlineDepth)
+#else
 extern constinit thread_local bool t_onWorker;
 extern constinit thread_local int t_inlineDepth;
+#endif
 extern bool g_fifoPending;
 
 void* Reserve(size_t payloadSize, void (*run)(void*));
@@ -37,7 +45,9 @@ inline bool Active() noexcept { return detail::g_active.load(std::memory_order_r
 inline bool OnWorker() noexcept { return detail::t_onWorker; }
 // True when a GX entry point on this thread must be recorded instead of executed.
 inline bool ShouldDefer() noexcept {
-    return Active() && !detail::t_onWorker && detail::t_inlineDepth == 0;
+    // The worker runs with a nonzero inline depth (see WorkerMain), so one thread-local read
+    // covers both conditions.
+    return Active() && detail::t_inlineDepth == 0;
 }
 
 template <typename F>

@@ -13,6 +13,13 @@
 #include <unistd.h>
 #endif
 
+#if defined(__WIIU__)
+#include <mutex>
+#include <coreinit/core.h>
+#include <coreinit/thread.h>
+#include <cstdio>
+#endif
+
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <pwd.h>
@@ -47,6 +54,10 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
     std::error_code ec;
     const auto resolved = std::filesystem::weakly_canonical(path, ec);
     return (ec ? std::filesystem::path(path) : resolved).parent_path();
+#elif defined(__WIIU__)
+    // The .rpx/.wuhb cannot see its own path; the app's files live in its SD card folder.
+    // wut makes "fs:" the default device, so this is sd:/wiiu/apps/Wiicompiled.
+    return std::filesystem::path("/vol/external01/wiiu/apps/Wiicompiled");
 #elif defined(__linux__)
     std::vector<char> buffer(256);
     for (;;) {
@@ -79,6 +90,10 @@ std::filesystem::path ApplicationDataDirectory(std::string_view applicationName)
     if (const passwd* user = getpwuid(getuid()); user && user->pw_dir && *user->pw_dir) {
         return std::filesystem::path(user->pw_dir) / "Library" / "Application Support" / applicationName;
     }
+#elif defined(__WIIU__)
+    // One folder on the SD card holds the app, its settings and its saves.
+    (void)applicationName;
+    return *ExecutableDirectory();
 #endif
     return std::filesystem::current_path() / applicationName;
 }
@@ -95,4 +110,66 @@ uint64_t CurrentProcessId() noexcept {
 #endif
 }
 
+void NameCurrentThread(const char* name) noexcept {
+#if defined(__WIIU__)
+    OSSetThreadName(OSGetCurrentThread(), name);
+    std::fprintf(stderr, "[thread] '%s' runs on core %u at priority %d\n", name, OSGetCoreId(),
+                 OSGetThreadPriority(OSGetCurrentThread()));
+#elif defined(_WIN32)
+    const std::wstring wide(name, name + std::char_traits<char>::length(name));
+    SetThreadDescription(GetCurrentThread(), wide.c_str());
+#else
+    (void)name;
+#endif
+}
+
+#if defined(__WIIU__)
+namespace {
+std::mutex g_coreScopeMutex;
+OSThread* g_coreScopeOwner = nullptr; // written under g_coreScopeMutex; read by the owner only
+uint32_t g_coreScopeAffinity = 0;
+int32_t g_coreScopePriority = -1;
+} // namespace
+
+ThreadPlacementScope::ThreadPlacementScope(int core, int priority) noexcept {
+    g_coreScopeMutex.lock();
+    g_coreScopeOwner = OSGetCurrentThread();
+    g_coreScopeAffinity = core >= 0 && core < 3 ? 1u << core : 0;
+    g_coreScopePriority = priority >= 0 && priority <= 31 ? priority : -1;
+}
+
+ThreadPlacementScope::~ThreadPlacementScope() {
+    g_coreScopeOwner = nullptr;
+    g_coreScopeMutex.unlock();
+}
+#else
+ThreadPlacementScope::ThreadPlacementScope(int, int) noexcept {}
+ThreadPlacementScope::~ThreadPlacementScope() = default;
+#endif
+
 } // namespace RuntimePlatform
+
+#if defined(__WIIU__)
+// wut starts every std::thread through OSCreateThread with any-core affinity (linked with
+// --wrap=OSCreateThread). Inside a ThreadPlacementScope the thread gets the scope's core and
+// priority instead.
+extern "C" BOOL __real_OSCreateThread(OSThread* thread, OSThreadEntryPointFn entry, int32_t argc, void* argv,
+                                      void* stack, uint32_t stackSize, int32_t priority,
+                                      OSThreadAttributes attributes);
+
+extern "C" BOOL __wrap_OSCreateThread(OSThread* thread, OSThreadEntryPointFn entry, int32_t argc, void* argv,
+                                      void* stack, uint32_t stackSize, int32_t priority,
+                                      OSThreadAttributes attributes) {
+    if (RuntimePlatform::g_coreScopeOwner == OSGetCurrentThread()) {
+        if (RuntimePlatform::g_coreScopeAffinity != 0) {
+            attributes = static_cast<OSThreadAttributes>(
+                (static_cast<uint32_t>(attributes) & ~static_cast<uint32_t>(OS_THREAD_ATTRIB_AFFINITY_ANY)) |
+                RuntimePlatform::g_coreScopeAffinity);
+        }
+        if (RuntimePlatform::g_coreScopePriority >= 0) {
+            priority = RuntimePlatform::g_coreScopePriority;
+        }
+    }
+    return __real_OSCreateThread(thread, entry, argc, argv, stack, stackSize, priority, attributes);
+}
+#endif

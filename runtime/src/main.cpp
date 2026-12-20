@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "platform/thread_local.h"
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -40,6 +41,16 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <dbghelp.h>
+#elif defined(__WIIU__)
+#include <coreinit/context.h>
+#include <coreinit/exception.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <proc_ui/procui.h>
+#include <csignal>
+#include <unistd.h>
+// Defined in platform/wiiu/stdio_wiiu.cpp.
+void EnableUdpConsoleMirror();
 #else
 #include <fcntl.h>
 #include <signal.h>
@@ -55,6 +66,60 @@
 #endif
 #endif
 #include <unistd.h>
+#endif
+
+#if defined(__WIIU__)
+namespace {
+// After a crash the application stays in the foreground and keeps answering ProcUI, so the
+// HOME Menu's "close software" can end it; a stopped application left the console needing a
+// power cycle. (A wiiload upload stalls while the crashed application runs, so a new build
+// can't take its place yet.) It does not leave for the Wii U Menu itself: returning to the
+// menu that way hung on the test console. ProcUI needs the main core: a crash on the main thread answers it
+// itself, a crash elsewhere can't count on the main thread (it may be waiting on the
+// thread that crashed), so the main thread is suspended and a fresh thread on the main
+// core takes over.
+[[noreturn]] void RunProcUiExit() {
+    // The GX2 release callback parks the render thread first, which may be waiting on the
+    // thread that crashed; the process is going away, so skip it.
+    ProcUIClearCallbacks();
+    for (;;) {
+        const ProcUIStatus status = ProcUIProcessMessages(TRUE);
+        if (status == PROCUI_STATUS_EXITING) {
+            break;
+        }
+        if (status == PROCUI_STATUS_RELEASE_FOREGROUND) {
+            ProcUIDrawDoneRelease();
+        }
+    }
+    ProcUIShutdown();
+    std::_Exit(EXIT_FAILURE);
+}
+
+int ProcUiExitThread(int, void*) {
+    RunProcUiExit();
+    return 0;
+}
+
+[[noreturn]] void WaitForNextLaunchAfterCrash() {
+    OSThread* mainThread = OSGetDefaultThread(1);
+    if (OSGetCurrentThread() == mainThread) {
+        RunProcUiExit();
+    }
+    alignas(16) static uint8_t s_stack[64 * 1024];
+    static OSThread s_thread;
+    if (mainThread != nullptr) {
+        OSSuspendThread(mainThread);
+    }
+    if (OSCreateThread(&s_thread, ProcUiExitThread, 0, nullptr, s_stack + sizeof(s_stack),
+                       sizeof(s_stack), 1, OS_THREAD_ATTRIB_AFFINITY_CPU1)) {
+        OSSetThreadName(&s_thread, "Crash: wait for next launch");
+        OSResumeThread(&s_thread);
+    }
+    for (;;) {
+        OSSleepTicks(OSSecondsToTicks(1));
+    }
+}
+} // namespace
 #endif
 
 #include "abi_bridge.h"
@@ -94,7 +159,12 @@ namespace {
 std::string FormatHostStackTrace(unsigned framesToSkip = 0);
 
 // Set only on the thread running guest code, while it runs. Guest fibers switch on this thread.
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(bool, t_runningGuest, false)
+#define t_runningGuest MKW_TLS_REF(t_runningGuest)
+#else
 constinit thread_local bool t_runningGuest = false;
+#endif
 
 struct GuestThreadScope {
     GuestThreadScope() { t_runningGuest = true; }
@@ -343,6 +413,13 @@ void CloseFileDescriptor(int fd) {
 #endif
 
 bool InstallTranscriptPipe(int& outReadFd, int& outWriteFd, int targetFd) {
+#if defined(__WIIU__)
+    // Cafe OS has no pipes; the transcript then stays with the log file alone.
+    (void)outReadFd;
+    (void)outWriteFd;
+    (void)targetFd;
+    return false;
+#endif
 #if defined(_WIN32)
     int pipeFds[2]{-1, -1};
     if (_pipe(pipeFds, 8192, _O_BINARY) != 0) {
@@ -746,8 +823,17 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
     // Written once per process: several fatal paths can fire in sequence
     // (e.g. an exception followed by the exit-code report) and the snapshots
     // are large.
+    // On the Wii U the 120 MiB takes seconds to write to the SD card and is rarely needed:
+    // there it is written only when sd:/wiiu/apps/Wiicompiled/crash_memory exists.
     static std::atomic_bool s_memorySnapshotWritten{false};
-    if (!s_memorySnapshotWritten.exchange(true, std::memory_order_acq_rel)) {
+#if defined(__WIIU__)
+    std::error_code snapshotEc;
+    const bool wantSnapshot =
+        std::filesystem::exists("/vol/external01/wiiu/apps/Wiicompiled/crash_memory", snapshotEc);
+#else
+    constexpr bool wantSnapshot = true;
+#endif
+    if (wantSnapshot && !s_memorySnapshotWritten.exchange(true, std::memory_order_acq_rel)) {
         SystemBridge::WriteGuestMemorySnapshot(out, runDirectory / "mem1.bin");
     }
 
@@ -862,7 +948,11 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
     WriteCrashArtifacts("missing_target", message.str(), &target);
     ShowRuntimeFatalPopup("Missing translated function", message.str());
     MarkFatalErrorReported();
+#if defined(__WIIU__)
+    WaitForNextLaunchAfterCrash();
+#else
     std::exit(EXIT_FAILURE);
+#endif
 }
 
 } // namespace RuntimeCrash
@@ -1134,6 +1224,111 @@ void InstallSehLogger() {
         SetUnhandledExceptionFilter(UnhandledSehFilter);
     }
 }
+#elif defined(__WIIU__)
+// Cafe OS counterpart to SehLogger. There are no POSIX signals; the kernel reports DSI/ISI/
+// program exceptions to a per-type callback instead. Nothing needs resolving here (the Wii U
+// guest memory backend uses no page protections, see guest_flat_memory_wiiu.cpp), so every such
+// exception is either a recoverable probe (g_suppressSehReporting with a jump target armed) or
+// fatal. The callback runs in exception context, so it only records the fault and redirects the
+// faulting thread to CafeFaultContinuation, which does the reporting on that thread's own stack.
+// The fault details travel to it as ordinary arguments (r3-r6 of the redirected context): the
+// callback must not touch thread-local state, which is emulated on Cafe OS and may allocate.
+namespace {
+struct CafeFaultRecord {
+    uint32_t type = 0;
+    uint32_t pc = 0;
+    uint32_t dar = 0;
+    uint32_t dsisr = 0;
+};
+
+[[noreturn]] void CafeFaultContinuation(uint32_t type, uint32_t pc, uint32_t dar, uint32_t dsisr,
+                                       uint32_t hostLr, uint32_t hostSp) {
+    const CafeFaultRecord fault{type, pc, dar, dsisr};
+    // DSISR bit 6 (0x02000000) is set for a store.
+    const bool isWrite = fault.type == OS_EXCEPTION_TYPE_DSI && (fault.dsisr & 0x02000000u) != 0;
+    if (g_suppressSehReporting && g_sehJumpTarget) {
+        g_sehLastExceptionCode = fault.type;
+        g_sehLastExceptionAddress = fault.pc;
+        g_sehLastAccessType = isWrite ? 1u : 0u;
+        g_sehLastAccessedAddress = fault.dar;
+        longjmp(*g_sehJumpTarget, 1);
+    }
+
+    static std::atomic_flag s_inCrashHandler = ATOMIC_FLAG_INIT;
+    if (s_inCrashHandler.test_and_set()) {
+        std::_Exit(EXIT_FAILURE);
+    }
+    RT_LOG(RT_TAG_RUNTIME) << "Cafe OS exception " << fault.type << " at pc 0x" << std::hex << fault.pc
+                           << " (dar 0x" << fault.dar << ", dsisr 0x" << fault.dsisr << ")" << std::dec;
+    if (!g_lastEntryLabel.empty()) {
+        std::cerr << " while executing " << g_lastEntryLabel;
+    }
+    std::cerr << std::endl;
+    {
+        // Native call chain at the fault: the faulting function's LR, then the saved LR of
+        // each frame on the back chain (load addresses; the startup
+        // log gives where InstallCafeExceptionHandlers landed, to map them back to the .elf).
+        char line[512];
+        int length = std::snprintf(line, sizeof(line), "%08x", hostLr);
+        uint32_t frame = hostSp;
+        for (int depth = 0; depth < 20 && frame != 0 && (frame & 3) == 0; ++depth) {
+            const uint32_t next = *reinterpret_cast<const uint32_t*>(frame);
+            if (next <= frame || next - frame > 0x100000) {
+                break;
+            }
+            length += std::snprintf(line + length, sizeof(line) - length, " %08x",
+                                    reinterpret_cast<const uint32_t*>(next)[1]);
+            if (length >= static_cast<int>(sizeof(line)) - 12) {
+                break;
+            }
+            frame = next;
+        }
+        RT_LOG(RT_TAG_RUNTIME) << "native frames: " << line << std::endl;
+    }
+    if (const CpuContext* cpu = TryGetCpuContext()) {
+        RT_LOG(RT_TAG_RUNTIME) << "===== DUMPING CPU STATE =====" << std::endl;
+        SystemBridge::DumpCpuState(cpu);
+    }
+    std::ostringstream popupDetails;
+    popupDetails << "A Cafe OS exception (" << fault.type << ") occurred";
+    if (!g_lastEntryLabel.empty()) {
+        popupDetails << " while executing " << g_lastEntryLabel;
+    }
+    if (fault.type == OS_EXCEPTION_TYPE_DSI) {
+        popupDetails << ".\n\nThe game attempted a " << (isWrite ? "write" : "read")
+                     << " at host address 0x" << std::hex << fault.dar << std::dec;
+    }
+    popupDetails << ".\n\nThe process transcript and crash log contain the full CPU diagnostics.";
+    ShowRuntimeFatalPopup("a native crash occurred", popupDetails.str());
+    WriteFatalLogImpl("cafe-exception");
+    std::cerr.flush();
+    std::cout.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    WaitForNextLaunchAfterCrash();
+}
+
+template <OSExceptionType Type>
+BOOL CafeExceptionCallback(OSContext* context) {
+    context->gpr[3] = static_cast<uint32_t>(Type);
+    context->gpr[4] = context->srr0;
+    context->gpr[5] = context->dar;
+    context->gpr[6] = context->dsisr;
+    context->gpr[7] = context->lr;
+    context->gpr[8] = context->gpr[1];
+    context->srr0 = reinterpret_cast<uint32_t>(&CafeFaultContinuation);
+    return TRUE;
+}
+} // namespace
+
+void InstallCafeExceptionHandlers() {
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_DSI,
+                             CafeExceptionCallback<OS_EXCEPTION_TYPE_DSI>);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI,
+                             CafeExceptionCallback<OS_EXCEPTION_TYPE_ISI>);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM,
+                             CafeExceptionCallback<OS_EXCEPTION_TYPE_PROGRAM>);
+}
 #else
 // POSIX counterpart to SehLogger above. Unlike Windows' AddVectoredExceptionHandler, which lets
 // GuestFlat and this module each install their own handler and defensively re-check each other,
@@ -1354,6 +1549,23 @@ int RuntimeMain(int argc, char** argv) {
     ConfigureWindowsFatalDialogBehavior();
     InstallSehLogger();
     WindowsTimerResolutionGuard timerResolutionGuard;
+#elif defined(__WIIU__)
+    InstallCafeExceptionHandlers();
+    ::EnableUdpConsoleMirror();
+    RT_LOGF(RT_TAG_RUNTIME, "InstallCafeExceptionHandlers loaded at %p\n",
+            reinterpret_cast<void*>(&InstallCafeExceptionHandlers));
+    {
+        // Debugging aid: with sd:/wiiu/apps/Wiicompiled/crash_test present, a worker thread
+        // faults after 30 seconds, to check how a crash off the main thread leaves the console.
+        std::error_code ec;
+        if (std::filesystem::exists("/vol/external01/wiiu/apps/Wiicompiled/crash_test", ec)) {
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(30));
+                RT_LOG(RT_TAG_RUNTIME) << "crash_test: faulting a worker thread now" << std::endl;
+                *reinterpret_cast<volatile uint32_t*>(uintptr_t{4}) = 1;
+            }).detach();
+        }
+    }
 #else
     InstallPosixMemoryFaultHandler();
 #endif
@@ -1376,6 +1588,21 @@ int RuntimeMain(int argc, char** argv) {
                                             "'; the game runtime only accepts --race[=<course id>], --race-cpu and --headless, use Config.toml through the installed host.");
             }
         }
+#if defined(__WIIU__)
+        // Cafe OS starts the app without arguments: boot_race.txt next to it holds the
+        // --race options instead (a development aid; unknown options are ignored with a log).
+        if (std::FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/boot_race.txt", "rb")) {
+            char text[256] = {};
+            const size_t length = std::fread(text, 1, sizeof(text) - 1, file);
+            std::fclose(file);
+            std::istringstream tokens(std::string(text, length));
+            for (std::string token; tokens >> token;) {
+                if (!BootRace::ParseArgument(token.c_str())) {
+                    RT_LOG(RT_TAG_RUNTIME) << "boot_race.txt: ignoring '" << token << "'" << std::endl;
+                }
+            }
+        }
+#endif
         if (g_headless && !BootRace::Requested()) {
             throw std::invalid_argument("--headless needs --race[=<course id>] or --race-cpu");
         }
@@ -1453,6 +1680,11 @@ int RuntimeMain(int argc, char** argv) {
 #elif defined(_WIN32)
         static constexpr std::array<GraphicsBackendEntry, 3> kGraphicsBackends{{
             {"auto", BACKEND_AUTO}, {"d3d12", BACKEND_D3D12}, {"vulkan", BACKEND_VULKAN},
+        }};
+#elif defined(__WIIU__)
+        // GX2 is the only renderer on Wii U.
+        static constexpr std::array<GraphicsBackendEntry, 1> kGraphicsBackends{{
+            {"auto", BACKEND_AUTO},
         }};
 
 #endif

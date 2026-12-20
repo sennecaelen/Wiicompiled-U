@@ -1,4 +1,5 @@
 #include "gx_worker.h"
+#include "platform/thread_local.h"
 
 #include "perf_stats.h"
 #include "runtime_config.h"
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <memory>
 #include <thread>
+
+#include "platform/host_platform.h"
 #include <vector>
 
 #if defined(_WIN32)
@@ -28,8 +31,10 @@ void GxWorkerReplayFifoBurst(const uint8_t* data, uint32_t sizeBytes);
 namespace GxWorker {
 namespace detail {
 std::atomic<bool> g_active{false};
+#if !MKW_EMULATED_TLS
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
+#endif
 bool g_fifoPending = false;
 } // namespace detail
 
@@ -38,6 +43,9 @@ struct Header {
     void (*run)(void* payload);
     uint32_t size;
     uint32_t reserved;
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t padding; // 32-bit hosts: keeps the header, and so each payload, kAlign-sized
+#endif
 };
 constexpr size_t kHeaderSize = 16;
 static_assert(sizeof(Header) == kHeaderSize);
@@ -200,6 +208,14 @@ void ReplayFifo(void* payload) {
 
 void WorkerMain() {
     detail::t_onWorker = true;
+    detail::t_inlineDepth = 1; // never deferred; ShouldDefer reads only the depth
+#if MKW_EMULATED_TLS
+    // Registered while this thread runs, so its thread-local lookups skip the OS call.
+    MkwTls::RegisterCurrentThreadStack();
+    struct StackGuard {
+        ~StackGuard() { MkwTls::UnregisterCurrentThreadStack(); }
+    } stackGuard;
+#endif
     struct SignalExit {
         ~SignalExit() {
             std::lock_guard lock{g_tailMutex};
@@ -208,9 +224,7 @@ void WorkerMain() {
         }
     } signalExit;
     AuroraSetGxProducerThread();
-#if defined(_WIN32)
-    SetThreadDescription(GetCurrentThread(), L"GX worker");
-#endif
+    RuntimePlatform::NameCurrentThread("GX worker");
     uint64_t tail = g_tail.load(std::memory_order_relaxed);
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);
@@ -391,7 +405,13 @@ void Start() {
     g_stop.store(false, std::memory_order_relaxed);
     g_abandon.store(false, std::memory_order_relaxed);
     g_exited.store(false, std::memory_order_relaxed);
-    g_thread = new std::thread(WorkerMain);
+    {
+        // Core 2, beside GX2's own thread: off the game thread's core 1, so the two overlap.
+        // Level with GX2 (15) and above the other threads there, so it starts as soon as the game
+        // thread hands it work or waits for it; it idles in a short spin and then a wait.
+        RuntimePlatform::ThreadPlacementScope placement{2, 15};
+        g_thread = new std::thread(WorkerMain);
+    }
     detail::g_active.store(true, std::memory_order_release);
     RT_LOGF(RT_TAG_GX, "GX worker started\n");
 }

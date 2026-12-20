@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "platform/thread_local.h"
 #include <filesystem>
 #include <optional>
 #include <ostream>
@@ -15,8 +16,9 @@
 // the norm. A POSIX signal handler jumping back to here must use the sig-prefixed pair instead:
 // only sigsetjmp/siglongjmp save and restore the process signal mask, which is what keeps SIGSEGV
 // from staying blocked (and a second fault during the same ctor loop from escalating instead of
-// trapping) after the first recovered fault.
-#if defined(_WIN32)
+// trapping) after the first recovered fault. Cafe OS has no POSIX signals (and newlib there no
+// sigjmp_buf); faults reach the runtime through OSSetExceptionCallback instead.
+#if defined(_WIN32) || defined(__WIIU__)
 using MkwJmpBuf = jmp_buf;
 #define MKW_SETJMP(buf) setjmp(buf)
 #else
@@ -27,12 +29,25 @@ using MkwJmpBuf = sigjmp_buf;
 // Global flag to suppress SEH reporting (caught by system_bridge)
 extern bool g_suppressSehReporting;
 // Jump buffer for SEH recovery
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(MkwJmpBuf*, g_sehJumpTarget, nullptr)
+#define g_sehJumpTarget MKW_TLS_REF(g_sehJumpTarget)
+MKW_TLS_GLOBAL(uint32_t, g_sehLastExceptionCode, 0)
+#define g_sehLastExceptionCode MKW_TLS_REF(g_sehLastExceptionCode)
+MKW_TLS_GLOBAL(uintptr_t, g_sehLastExceptionAddress, 0)
+#define g_sehLastExceptionAddress MKW_TLS_REF(g_sehLastExceptionAddress)
+MKW_TLS_GLOBAL(uintptr_t, g_sehLastAccessedAddress, 0)
+#define g_sehLastAccessedAddress MKW_TLS_REF(g_sehLastAccessedAddress)
+MKW_TLS_GLOBAL(uint32_t, g_sehLastAccessType, 0)
+#define g_sehLastAccessType MKW_TLS_REF(g_sehLastAccessType)
+#else
 extern thread_local MkwJmpBuf* g_sehJumpTarget;
 // SEH details for the most recent trapped exception (used during ctor execution).
 extern thread_local uint32_t g_sehLastExceptionCode;
 extern thread_local uintptr_t g_sehLastExceptionAddress;
 extern thread_local uintptr_t g_sehLastAccessedAddress;
 extern thread_local uint32_t g_sehLastAccessType;
+#endif
 
 void WriteFatalLog(std::string_view reason);
 void SetRuntimeExitCode(int code);

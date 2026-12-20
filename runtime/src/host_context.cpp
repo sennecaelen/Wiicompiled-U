@@ -1,4 +1,5 @@
 #include "host_context.h"
+#include "platform/thread_local.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -14,7 +15,7 @@
 
 extern "C" void mkw_co_switch(void** targetSp, void** sourceSp);
 extern "C" void* mkw_co_init(void* stackTop, void (*entry)(void*), void* argument);
-#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__))
+#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__)) || defined(__WIIU__)
 #include <libco.h>
 
 #include <cstdlib>
@@ -158,7 +159,7 @@ void Switch(Handle target)
     g_current = source;
 }
 
-#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__))
+#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__)) || defined(__WIIU__)
 
 namespace {
 struct Context {
@@ -168,8 +169,16 @@ struct Context {
     bool ownsNative = false;
 };
 
+#if MKW_EMULATED_TLS
+using ContextMap = std::unordered_map<cothread_t, Context*>;
+MKW_TLS_GLOBAL(Context*, g_current, nullptr)
+#define g_current MKW_TLS_REF(g_current)
+MKW_TLS_GLOBAL(ContextMap, g_contexts)
+#define g_contexts MKW_TLS_REF(g_contexts)
+#else
 thread_local Context* g_current = nullptr;
 thread_local std::unordered_map<cothread_t, Context*> g_contexts;
+#endif
 
 void ContextEntry()
 {
@@ -200,6 +209,10 @@ bool InitializeScheduler(Handle* scheduler)
     g_current = context;
     g_contexts.emplace(context->native, context);
     *scheduler = context;
+#if MKW_EMULATED_TLS
+    // The scheduler thread runs every fiber and lives until exit.
+    MkwTls::RegisterCurrentThreadStack();
+#endif
     return true;
 }
 
@@ -230,6 +243,12 @@ Handle Create(std::size_t stackSize, Entry entry, void* argument)
     }
 
     g_contexts.emplace(context->native, context);
+#if MKW_EMULATED_TLS
+    // libco's block: its state, the stack and alignment slack (ppc.c state_size, above_stack,
+    // stack_align). Fibers run on the thread that creates them.
+    const auto low = reinterpret_cast<uintptr_t>(context->native);
+    MkwTls::RegisterStack(low, low + stackSize + 1024u + 2048u + 256u);
+#endif
     return context;
 }
 
@@ -242,6 +261,9 @@ void Destroy(Handle context)
 
     g_contexts.erase(nativeContext->native);
     if (nativeContext->ownsNative) {
+#if MKW_EMULATED_TLS
+        MkwTls::UnregisterStack(reinterpret_cast<uintptr_t>(nativeContext->native));
+#endif
         co_delete(nativeContext->native);
     }
     delete nativeContext;

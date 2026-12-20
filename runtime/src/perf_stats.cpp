@@ -1,4 +1,5 @@
 #include "perf_stats.h"
+#include "platform/thread_local.h"
 
 #include "runtime_log.h"
 
@@ -17,6 +18,10 @@
 #if defined(_WIN32)
 #include <intrin.h>
 #include <windows.h>
+#elif defined(__WIIU__)
+#include <coreinit/thread.h>
+#include <malloc.h>
+#include <unistd.h>
 #endif
 
 namespace PerfStats {
@@ -31,7 +36,12 @@ constexpr std::array<const char*, kSiteCount> kSiteNames{
     "BeginFrameSync", "FrameSlot", "VI", "AudioJoin", "GxRingBackpressure", "Events",
 };
 
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(Clock::duration, t_wait)
+#define t_wait MKW_TLS_REF(t_wait)
+#else
 thread_local Clock::duration t_wait{};
+#endif
 
 struct SiteTotals {
     std::atomic<uint64_t> count{0};
@@ -66,6 +76,15 @@ Clock::time_point g_historyLast{};
 bool LoggingEnabled() noexcept {
     static const bool enabled = [] {
         const char* value = std::getenv("MKW_PERF_STATS");
+#if defined(__WIIU__)
+        // No environment on the Wii U: a marker file next to the app turns the log on.
+        if (value == nullptr) {
+            if (std::FILE* marker = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/perf_stats", "rb")) {
+                std::fclose(marker);
+                return true;
+            }
+        }
+#endif
         return value != nullptr && std::strcmp(value, "0") != 0;
     }();
     return enabled;
@@ -180,6 +199,10 @@ int64_t ThreadCpuTicks() noexcept {
 #if defined(_WIN32)
     ULONG64 cycles = 0;
     return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? static_cast<int64_t>(cycles) : -1;
+#elif defined(__WIIU__)
+    // Cafe OS keeps per-thread core time in the OSThread itself. It excludes the slice the
+    // thread is running right now, so it trails by at most one scheduling quantum.
+    return static_cast<int64_t>(OSGetCurrentThread()->coreTimeConsumedNs);
 #else
     timespec ts{};
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
@@ -212,7 +235,10 @@ double CpuMsPerFrame(int64_t& previous, int64_t now, double ticksPerMs) noexcept
     return ms;
 }
 
+uint32_t g_peak[5] = {};
+
 void LogWindowExtras(Clock::time_point now) noexcept {
+    RT_LOGF("perf", "peak KiB/frame: vert %u uniform %u index %u storage %u texupload %u\n", g_peak[0] / 1024, g_peak[1] / 1024, g_peak[2] / 1024, g_peak[3] / 1024, g_peak[4] / 1024);
     char waits[512];
     int length = 0;
     for (size_t i = 0; i < kSiteCount; ++i) {
@@ -319,6 +345,13 @@ void OnFramePresented(const FrameTiming& timing) noexcept {
     if (!LoggingEnabled()) {
         return;
     }
+    if (const AuroraStats* st = aurora_get_stats()) {
+        g_peak[0] = std::max(g_peak[0], st->lastVertSize);
+        g_peak[1] = std::max(g_peak[1], st->lastUniformSize);
+        g_peak[2] = std::max(g_peak[2], st->lastIndexSize);
+        g_peak[3] = std::max(g_peak[3], st->lastStorageSize);
+        g_peak[4] = std::max(g_peak[4], st->lastTextureUploadSize);
+    }
     if (g_window.last == Clock::time_point{}) {
         g_window.last = now;
         return;
@@ -338,6 +371,16 @@ void OnFramePresented(const FrameTiming& timing) noexcept {
     RT_LOGF("perf", "busy ms/frame over %zu frames: avg %.3f median %.3f p95 %.3f max %.3f\n", kWindow,
             sum / kWindow, sorted[kWindow / 2], sorted[kWindow * 95 / 100], sorted[kWindow - 1]);
     LogWindowExtras(now);
+#if defined(__WIIU__)
+    {
+        // Every allocation, the GPU's included, comes from newlib's heap, which wut gives all
+        // of MEM2 at startup: arena is what it took from that pool so far.
+        const struct mallinfo info = mallinfo();
+        RT_LOGF("perf", "heap: %u KiB in use, %u KiB free in arena of %u KiB, break %p\n",
+                static_cast<unsigned>(info.uordblks / 1024), static_cast<unsigned>(info.fordblks / 1024),
+                static_cast<unsigned>(info.arena / 1024), sbrk(0));
+    }
+#endif
     g_window.count = 0;
 }
 
